@@ -115,6 +115,26 @@ def parse_args() -> argparse.Namespace:
         help="Optional explicit output height. When set with --width, overrides --max-long-edge.",
     )
     parser.add_argument(
+        "--skip-undistort",
+        action="store_true",
+        help=(
+            "Do not apply cv2.undistort even when the calibration has distortion "
+            "coefficients; only the first four values (fx fy cx cy) are used. This "
+            "matches the E2E dpvo_runner, which reads raw image manifests without "
+            "undistortion (e.g. the FireSim EuRoC workloads)."
+        ),
+    )
+    parser.add_argument(
+        "--max-deferred-frames",
+        type=int,
+        default=-1,
+        help=(
+            "If >= 0, fail (exit 3) unless DPVO initializes and the motion probe "
+            "defers at most this many frames. DPVO initializes on 0-based input "
+            "frame 7 + (deferred frames)."
+        ),
+    )
+    parser.add_argument(
         "--patches-per-frame",
         type=int,
         default=32,
@@ -720,6 +740,7 @@ def run_tracker(
     ba_debug_update_index: int,
     ba_debug_patches: list[int] | None,
     nn_reference=None,
+    tracker_trace: dict[str, Any] | None = None,
 ) -> tuple[
     Any,
     np.ndarray,
@@ -905,11 +926,30 @@ def run_tracker(
                 update_trace.append(entry)
         return result
 
+    # Motion-probe / initialization trace. DPVO defers a pre-initialization
+    # frame when motion_probe() < 2.0 and initializes once 8 frames are kept.
+    probe_records: list[dict[str, Any]] = []
+    init_input_frame: int | None = None
+    original_motion_probe = slam.motion_probe
+
+    def recording_motion_probe(*args: Any, **kwargs: Any) -> Any:
+        value = original_motion_probe(*args, **kwargs)
+        probe_value = float(value.item()) if hasattr(value, "item") else float(value)
+        probe_records.append(
+            {
+                "input_frame": current_frame_index,
+                "motion_probe": probe_value,
+                "deferred": bool(probe_value < 2.0),
+            }
+        )
+        return value
+
     slam.network.patchify.forward = recording_patchify_forward
     torch.rand_like = recording_rand_like
     slam.update = recording_update
     slam.network.update.forward = recording_network_update_forward
     dpvo_module.fastba.BA = recording_fastba_ba
+    slam.motion_probe = recording_motion_probe
 
     try:
         with torch.no_grad():
@@ -917,7 +957,10 @@ def run_tracker(
                 current_frame_index = tstamp
                 image_tensor = torch.from_numpy(frame).permute(2, 0, 1).cuda(non_blocking=False)
                 intrinsics_tensor = torch.from_numpy(intrinsics.copy()).cuda(non_blocking=False)
+                was_initialized = bool(slam.is_initialized)
                 slam(tstamp, image_tensor, intrinsics_tensor)
+                if not was_initialized and slam.is_initialized:
+                    init_input_frame = tstamp
             current_frame_index = None
 
             poses, tstamps = slam.terminate()
@@ -927,6 +970,22 @@ def run_tracker(
         slam.update = original_update
         slam.network.update.forward = original_network_update_forward
         dpvo_module.fastba.BA = original_fastba_ba
+        slam.motion_probe = original_motion_probe
+
+    if tracker_trace is not None:
+        probe_values = [record["motion_probe"] for record in probe_records]
+        tracker_trace.clear()
+        tracker_trace.update(
+            {
+                "motion_probe_threshold": 2.0,
+                "motion_probe": probe_records,
+                "deferred_input_frames": [r["input_frame"] for r in probe_records if r["deferred"]],
+                "min_motion_probe": min(probe_values) if probe_values else None,
+                "init_input_frame": init_input_frame,
+                "initialized": init_input_frame is not None,
+                "keyframes_kept": int(slam.n),
+            }
+        )
 
     points = slam.pg.points_.detach().cpu().numpy()[: slam.m].astype(np.float32, copy=False)
     colors = slam.pg.colors_.view(-1, 3).detach().cpu().numpy()[: slam.m].astype(np.uint8, copy=False)
@@ -1149,6 +1208,8 @@ def write_metadata(
     distortion: np.ndarray | None,
     centers_manifest_path: Path,
     bootstrap_depth_manifest_path: Path,
+    applied_distortion: np.ndarray | None = None,
+    tracker_trace: dict[str, Any] | None = None,
 ) -> None:
     metadata = {
         "format": "dpvo_python_testdata_v1",
@@ -1160,9 +1221,11 @@ def write_metadata(
         "frame_step": args.frame_step,
         "seed": args.seed,
         "images_are_preprocessed_bgr": True,
-        "undistortion_applied": bool(distortion is not None and distortion.size > 0),
+        "undistortion_applied": bool(applied_distortion is not None and applied_distortion.size > 0),
+        "undistortion_skipped_by_flag": bool(getattr(args, "skip_undistort", False)),
         "images_are_aligned_to_multiple_of_16": True,
         "source_frame_paths": [str(path) for path in source_paths],
+        "source_frame_names": [path.name for path in source_paths],
         "generated_frame_files": generated_names,
         "source_distortion_coefficients": [] if distortion is None else [float(value) for value in distortion.tolist()],
         "centers_manifest": str(centers_manifest_path),
@@ -1180,6 +1243,7 @@ def write_metadata(
         "dump_state": bool(args.dump_state),
         "ba_debug_update_index": int(args.ba_debug_update_index),
         "ba_debug_patches": parse_ba_debug_patches(args.ba_debug_patches),
+        "tracker_trace": tracker_trace or {},
     }
     if getattr(args, "nn_reference_metadata", None) is not None:
         metadata["weights"] = None  # ONNX initializers are authoritative; --weights is unused.
@@ -1207,17 +1271,20 @@ def main() -> int:
     source_intrinsics, distortion = load_calibration(args.calib)
     tracker_cfg = build_tracker_config(args)
 
+    applied_distortion = None if args.skip_undistort else distortion
+
     image_dir, golden_dir = prepare_output_root(args.output_root)
     frames, frame_names, intrinsics, src_width, src_height, dst_width, dst_height = preprocess_frames(
         image_paths=image_paths,
         source_intrinsics=source_intrinsics,
-        distortion=distortion,
+        distortion=applied_distortion,
         output_root=image_dir,
         width_override=args.width,
         height_override=args.height,
         max_long_edge=args.max_long_edge,
     )
 
+    tracker_trace: dict[str, Any] = {}
     (
         slam,
         poses,
@@ -1236,6 +1303,7 @@ def main() -> int:
         args.ba_debug_update_index,
         ba_debug_patches,
         nn_reference=nn_reference,
+        tracker_trace=tracker_trace,
     )
     active_tstamps = slam.pg.tstamps_[: slam.n].astype(np.int64, copy=False)
     active_patch_frames = slam.ix[: slam.m].detach().cpu().numpy().astype(np.int64, copy=False)
@@ -1262,6 +1330,8 @@ def main() -> int:
         distortion=distortion,
         centers_manifest_path=centers_manifest_path,
         bootstrap_depth_manifest_path=bootstrap_depth_manifest_path,
+        applied_distortion=applied_distortion,
+        tracker_trace=tracker_trace,
     )
 
     tensors: OrderedDict[str, np.ndarray] = OrderedDict(
@@ -1313,6 +1383,26 @@ def main() -> int:
         print(f"Included final DPVO patch-graph state tensors and {len(update_trace)} update trace snapshots")
     if args.dump_update_parity_cases:
         print(f"Wrote {len(update_parity_cases)} update parity cases under {update_parity_root}")
+    deferred = tracker_trace.get("deferred_input_frames", [])
+    min_probe = tracker_trace.get("min_motion_probe")
+    print(
+        "init_input_frame=%s deferred_input_frames=%s min_motion_probe=%s undistort=%s"
+        % (
+            tracker_trace.get("init_input_frame"),
+            deferred,
+            "n/a" if min_probe is None else f"{min_probe:.4f}",
+            "skipped" if args.skip_undistort else ("applied" if distortion is not None and distortion.size > 0 else "none"),
+        )
+    )
+    if args.max_deferred_frames >= 0:
+        init_frame = tracker_trace.get("init_input_frame")
+        if init_frame is None or len(deferred) > args.max_deferred_frames:
+            print(
+                f"[ERROR] Expected initialization with at most {args.max_deferred_frames} deferred frame(s); "
+                f"got init_input_frame={init_frame}, deferred_input_frames={deferred}",
+                file=sys.stderr,
+            )
+            return 3
     return 0
 
 

@@ -56,6 +56,71 @@ usage() {
   echo "  MODE=0  Generate all testdata"
   echo "  MODE=1  Generate dpvo_runner_parity_small"
   echo "  MODE=2  Generate dpvo_python_fast_p16"
+  echo "  MODE=3  Generate the EuRoC full-resolution validation golden (FireSim fast.yaml settings)"
+  echo "          EUROC_ROOT=<dir with <seq>/mav0/cam0/data> EUROC_SEQ=MH_01_easy FRAME_START=1"
+  echo "          EUROC_UNDISTORT=0|1 (default 0: raw pixels, same as the E2E dpvo_runner)"
+  echo "          Output: dpvo_python_euroc_mh01_first16_p16 for MH_01_easy from frame 1,"
+  echo "                  otherwise dpvo_python_euroc_<seq>_from<start>_16_p16 (override: EUROC_OUTPUT_NAME)"
+  echo "  (MODE=0 does not include MODE=3.)"
+}
+
+# EuRoC validation golden (X10). Tracker settings follow the FireSim E2E run:
+# dpvo_runner config/fast.yaml with PATCHES_PER_FRAME rewritten to 16
+# (REMOVAL_WINDOW 16, OPTIMIZATION_WINDOW 7, PATCH_LIFETIME 11, KEYFRAME_THRESH 15.0,
+# KEYFRAME_INDEX 4, DAMPED_LINEAR 0.5, BA_ITERATIONS 2, RANDOM centroids), 752x480 input,
+# 16 frames. The golden is FP32 (no mixed precision) like the other goldens.
+EUROC_ROOT=${EUROC_ROOT:-"$REPO_ROOT/datasets/EUROC"}
+EUROC_SEQ=${EUROC_SEQ:-MH_01_easy}
+FRAME_START=${FRAME_START:-1}
+EUROC_UNDISTORT=${EUROC_UNDISTORT:-0}
+EUROC_CALIB=${EUROC_CALIB:-"$REPO_ROOT/calib/euroc.txt"}
+
+euroc_output_name() {
+  if [ -n "${EUROC_OUTPUT_NAME:-}" ]; then
+    echo "$EUROC_OUTPUT_NAME"
+  elif [ "$EUROC_SEQ" = MH_01_easy ] && [ "$FRAME_START" = 1 ]; then
+    echo "dpvo_python_euroc_mh01_first16_p16"
+  else
+    echo "dpvo_python_euroc_${EUROC_SEQ}_from${FRAME_START}_16_p16"
+  fi
+}
+
+gen_dpvo_python_euroc_p16() {
+  local name images undistort_args=()
+  name="$(euroc_output_name)${SUFFIX}"
+  images="$EUROC_ROOT/$EUROC_SEQ/mav0/cam0/data"
+  if [ ! -d "$images" ]; then
+    echo "[ERROR] EuRoC image directory not found: $images" >&2
+    exit 1
+  fi
+  if [ "$EUROC_UNDISTORT" != 1 ]; then
+    undistort_args=(--skip-undistort)
+  fi
+  echo "[INFO] Generating $TESTDATA_ROOT/$NN_PRECISION/$name from $images (frame_start=$FRAME_START, undistort=$EUROC_UNDISTORT)"
+  "$PYTHON_BIN" "$SCRIPT_DIR/generate_dpvo_python_testdata.py" \
+    --weights "$WEIGHTS" \
+    --images "$images" \
+    --calib "$EUROC_CALIB" \
+    "${PRECISION_ARGS[@]}" \
+    "${undistort_args[@]}" \
+    --output-root "$TESTDATA_ROOT/$NN_PRECISION/$name" \
+    --width 752 \
+    --height 480 \
+    --frame-start "$FRAME_START" \
+    --frame-count 16 \
+    --patches-per-frame 16 \
+    --buffer-size 40 \
+    --removal-window 16 \
+    --optimization-window 7 \
+    --patch-lifetime 11 \
+    --keyframe-index 4 \
+    --keyframe-thresh 15.0 \
+    --motion-model DAMPED_LINEAR \
+    --motion-damping 0.5 \
+    --centroid-sel-strat RANDOM \
+    --seed 7 \
+    --max-deferred-frames 1 \
+    --dump-state
 }
 
 gen_dpvo_runner_parity_small() {
@@ -107,6 +172,9 @@ case "$MODE" in
     ;;
   2)
     gen_dpvo_python_fast_p16
+    ;;
+  3)
+    gen_dpvo_python_euroc_p16
     ;;
   *)
     echo "[ERROR] Unsupported MODE: $MODE" >&2
